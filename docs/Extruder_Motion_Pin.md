@@ -36,6 +36,16 @@ Two safety mechanisms are built in:
 If `RPi.GPIO` is not installed the controller falls back to a simulated
 mode and logs every state change — useful for testing on a non-Pi host.
 
+On a Klipper shutdown, including `M112`, each async controller cancels its
+pending events, stops accepting new events, and drives its configured GPIO
+pins LOW without waiting for their scheduled times. An in-progress GPIO write
+must finish before the shutdown LOW can be written. Errors are logged. On
+disconnect, each controller releases only its own pins.
+
+This is not a hardware safety interlock: GPIO writes can fail, and a host
+power loss or process crash may prevent the shutdown handler from running.
+Use independent hardware protection where an unsafe output could cause harm.
+
 ### `PrinterExtruder` changes
 
 The following new config keys were added to `PrinterExtruder`:
@@ -101,11 +111,9 @@ To reference the pin via the `rpi` MCU alias (as defined in
 extrude_motion_pin: rpi:gpio17
 ```
 
-An inverted pin (active-LOW hardware) is expressed with a `!` prefix:
-
-```ini
-extrude_motion_pin: !gpio17
-```
+The async BCM GPIO path recognizes the `!` prefix but does **not** invert
+the output. It drives physical LOW on shutdown, which may turn active-LOW
+hardware on. Do not rely on `!gpio17` for active-LOW hardware.
 
 > **Note:** The BCM GPIO path bypasses the MCU entirely.  The pin is
 > toggled directly from the host process using `RPi.GPIO`, so no

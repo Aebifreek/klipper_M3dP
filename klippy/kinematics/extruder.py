@@ -65,6 +65,8 @@ class AsyncGPIOController:
                      "RPi.GPIO" if self._GPIO is not None else "SIMULATED")
         printer.register_event_handler("klippy:connect",
                                        self._handle_connect)
+        printer.register_event_handler("klippy:shutdown",
+                                       self._handle_shutdown)
         printer.register_event_handler("klippy:disconnect",
                                        self._handle_disconnect)
 
@@ -73,6 +75,10 @@ class AsyncGPIOController:
     def _handle_connect(self):
         self._mcu = self.printer.lookup_object('mcu')
         logging.info("AsyncGPIOController: klippy:connect fired, MCU reference acquired")
+
+    def _handle_shutdown(self):
+        logging.info("AsyncGPIOController: klippy:shutdown fired, setting GPIO LOW")
+        self._stop()
 
     def _handle_disconnect(self):
         logging.info("AsyncGPIOController: klippy:disconnect fired, shutting down")
@@ -119,6 +125,10 @@ class AsyncGPIOController:
             gpio_num, value, print_time, wall_time,
             time.monotonic(), (wall_time - time.monotonic()) * 1000)
         with self._cond:
+            if not self._running:
+                logging.warning("AsyncGPIOController: ignoring gpio%d=%d"
+                                " after shutdown", gpio_num, value)
+                return
             pending = self._pending.setdefault(gpio_num, [])
             if pending:
                 prev_wall, prev_val = pending[-1]
@@ -145,17 +155,33 @@ class AsyncGPIOController:
         logging.debug("AsyncGPIOController: gpio%d=%d queued, pending=%d",
                       gpio_num, value, len(self._pending.get(gpio_num, [])))
 
+    def _stop(self):
+        """Stop scheduling and drive all owned pins LOW."""
+        with self._cond:
+            if not self._running:
+                return
+            self._running = False
+            for gpio_num, pending in self._pending.items():
+                pending.clear()
+                self._apply(gpio_num, 0)
+            self._cond.notify_all()
+
     def shutdown(self):
         """Stop the worker thread and release GPIO resources."""
-        with self._cond:
-            self._running = False
-            self._cond.notify_all()
+        self._stop()
         self._thread.join(timeout=1.0)
+        if self._thread.is_alive():
+            logging.error("AsyncGPIOController: worker did not stop;"
+                          " GPIO resources not released")
+            return
         if self._GPIO is not None:
-            try:
-                self._GPIO.cleanup()
-            except Exception:
-                pass
+            for gpio_num in self._pending:
+                try:
+                    self._GPIO.cleanup(gpio_num)
+                except Exception:
+                    logging.exception("AsyncGPIOController: cleanup gpio%d failed",
+                                      gpio_num)
+            self._GPIO = None
 
     # --- internal helpers -------------------------------------------------
 
@@ -179,8 +205,6 @@ class AsyncGPIOController:
         methods, avoiding any reactor lock contention."""
         logging.info("AsyncGPIOController: worker thread started")
         while True:
-            gpio_num = None
-            val = None
             with self._cond:
                 while self._running:
                     # Find the earliest pending event across all pins
@@ -207,13 +231,11 @@ class AsyncGPIOController:
                         "AsyncGPIOController: firing gpio%d=%d"
                         " (late by %.3fms)",
                         gpio_num, val, -wait * 1000)
+                    self._apply(gpio_num, val)
                     break
                 else:
                     break  # _running became False; exit outer loop
-            if gpio_num is None:
-                logging.info("AsyncGPIOController: worker thread stopping")
-                break  # shutting down
-            self._apply(gpio_num, val)
+        logging.info("AsyncGPIOController: worker thread stopping")
 
     def _apply(self, gpio_num, value):
         """Write the GPIO state to hardware."""
