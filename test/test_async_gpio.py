@@ -43,6 +43,7 @@ class AsyncGPIOShutdownTests(unittest.TestCase):
         self.gpio.BCM = 11
         self.gpio.OUT = 1
         self.gpio.LOW = 0
+        self.gpio.HIGH = 1
         self.gpio.setmode = mock.Mock()
         self.gpio.setwarnings = mock.Mock()
         self.gpio.setup = mock.Mock()
@@ -136,6 +137,64 @@ class AsyncGPIOShutdownTests(unittest.TestCase):
         second.schedule(27, 1, time.monotonic())
         self.assertTrue(fired.wait(2))
         self.gpio.output.assert_any_call(27, 1)
+
+    def test_inverted_config_motion_and_shutdown(self):
+        self.assertEqual(extruder._parse_gpio_bcm("!gpio27"), (27, True))
+        toolhead = mock.Mock()
+        toolhead.get_max_velocity.return_value = (300., 3000.)
+        gcode_dispatch = mock.Mock()
+        self.printer.lookup_object = lambda name: {
+            "toolhead": toolhead, "gcode": gcode_dispatch}[name]
+        self.printer.load_object = mock.Mock(return_value=mock.Mock())
+
+        def make_extruder(name, pin):
+            config = mock.Mock()
+            config.get_printer.return_value = self.printer
+            config.get_name.return_value = name
+            config.get.side_effect = lambda key, default=None: (
+                pin if key == "extrude_motion_pin" else default)
+            config.getfloat.side_effect = lambda key, default=None, **kwargs: (
+                {"nozzle_diameter": 0.4, "filament_diameter": 1.75}.get(
+                    key, default))
+            result = extruder.PrinterExtruder(config, 0)
+            self.addCleanup(result._async_gpio.shutdown)
+            result._async_gpio._print_time_to_wall_time = lambda pt: pt
+            return result
+
+        normal = make_extruder("extruder", "gpio17")
+        inverted = make_extruder("extruder1", "!rpi:gpio27")
+        self.assertEqual(self.gpio.setup.call_args_list, [
+            mock.call(17, self.gpio.OUT, initial=self.gpio.LOW),
+            mock.call(27, self.gpio.OUT, initial=self.gpio.HIGH)])
+        fired = threading.Event()
+        self.gpio.output.side_effect = lambda pin, value: fired.set()
+        move = types.SimpleNamespace(
+            axes_r=[0., 0., 0., 1.], axes_d=[1., 0., 0., 1.],
+            accel=1., start_v=0., cruise_v=1., accel_t=0.1, cruise_t=0.1,
+            decel_t=0.1, start_pos=[0.] * 4, end_pos=[0.] * 4)
+        for instance, pin, active in ((normal, 17, 1), (inverted, 27, 0)):
+            for distance, expected in ((1., active), (-1., 1 - active)):
+                fired.clear()
+                move.axes_d[3] = distance
+                instance.process_move(time.monotonic(), move, 3)
+                self.assertTrue(fired.wait(2))
+                self.gpio.output.assert_any_call(pin, expected)
+
+        self.printer.send_event("klippy:shutdown")
+        self.assertEqual(self.gpio.output.call_args_list[-2:],
+                         [mock.call(17, 0), mock.call(27, 1)])
+
+    def test_inverted_debounce_uses_logical_values(self):
+        controller = extruder.AsyncGPIOController(self.printer)
+        self.addCleanup(controller.shutdown)
+        controller.setup_pin(27, invert=True)
+        controller._print_time_to_wall_time = lambda pt: pt
+        later = time.monotonic() + 60
+        controller.schedule(27, 0, later)
+        controller.schedule(27, 1, later + 0.1)
+        with controller._cond:
+            self.assertEqual(controller._pending[27], [])
+        self.gpio.output.assert_not_called()
 
 
 if __name__ == "__main__":

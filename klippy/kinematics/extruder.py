@@ -11,12 +11,10 @@ import stepper, chelper
 ######################################################################
 
 def _parse_gpio_bcm(pin_desc):
-    """Extract the BCM GPIO number from a pin description such as
-    'gpio17', 'rpi:gpio17', or '!gpio17'.  Returns None if the
-    description is not in gpio<N> format."""
-    m = re.match(r'^[!^~]*(?:[^:]+:)?gpio(\d+)$', pin_desc.strip())
+    """Return the BCM GPIO number and inversion flag, or None."""
+    m = re.match(r'^([!^~]*)(?:[^:]+:)?gpio(\d+)$', pin_desc.strip())
     if m:
-        return int(m.group(1))
+        return int(m.group(2)), '!' in m.group(1)
     return None
 
 class AsyncGPIOController:
@@ -24,9 +22,9 @@ class AsyncGPIOController:
     Background-thread GPIO manager for Raspberry Pi (BCM) pins.
 
     The extruder calls schedule(gpio_num, value, print_time) to request
-    a pin state change.  The worker thread converts print_time to a
-    wall-clock time and fires the GPIO change at approximately that
-    moment via RPi.GPIO, independently of the MCU command pipeline.
+    a logical pin state change.  The worker fires the corresponding
+    physical GPIO change at approximately that moment via RPi.GPIO,
+    independently of the MCU command pipeline.
 
     Debounce rule: a 1->0 event followed by a 0->1 event on the same
     pin within DEBOUNCE_TIME seconds are BOTH cancelled – the pin keeps
@@ -48,6 +46,7 @@ class AsyncGPIOController:
         self._GPIO = None
         # Per-pin sorted queue:  gpio_num -> [(print_time, value), ...]
         self._pending = {}
+        self._invert = {}
         self._cond = threading.Condition()
         self._running = True
         try:
@@ -77,7 +76,7 @@ class AsyncGPIOController:
         logging.info("AsyncGPIOController: klippy:connect fired, MCU reference acquired")
 
     def _handle_shutdown(self):
-        logging.info("AsyncGPIOController: klippy:shutdown fired, setting GPIO LOW")
+        logging.info("AsyncGPIOController: klippy:shutdown fired, setting GPIO inactive")
         self._stop()
 
     def _handle_disconnect(self):
@@ -86,20 +85,23 @@ class AsyncGPIOController:
 
     # --- public interface -------------------------------------------------
 
-    def setup_pin(self, gpio_num):
-        """Configure a BCM GPIO pin as a digital output (initial LOW)."""
-        logging.info("AsyncGPIOController: setup_pin gpio%d", gpio_num)
+    def setup_pin(self, gpio_num, invert=False):
+        """Configure a BCM GPIO pin as a digital output (initially inactive)."""
+        logging.info("AsyncGPIOController: setup_pin gpio%d invert=%s",
+                     gpio_num, invert)
+        with self._cond:
+            self._invert[gpio_num] = invert
+            self._pending.setdefault(gpio_num, [])
         if self._GPIO is not None:
             try:
+                initial = self._GPIO.HIGH if invert else self._GPIO.LOW
                 self._GPIO.setup(gpio_num, self._GPIO.OUT,
-                                 initial=self._GPIO.LOW)
-                logging.info("AsyncGPIOController: gpio%d configured as OUTPUT LOW",
-                             gpio_num)
+                                 initial=initial)
+                logging.info("AsyncGPIOController: gpio%d configured as OUTPUT %d",
+                             gpio_num, initial)
             except Exception as e:
                 logging.error("AsyncGPIOController: setup_pin gpio%d failed: %s",
                               gpio_num, e)
-        with self._cond:
-            self._pending.setdefault(gpio_num, [])
 
     def schedule(self, gpio_num, value, print_time):
         """
@@ -156,7 +158,7 @@ class AsyncGPIOController:
                       gpio_num, value, len(self._pending.get(gpio_num, [])))
 
     def _stop(self):
-        """Stop scheduling and drive all owned pins LOW."""
+        """Stop scheduling and drive all owned pins to their inactive state."""
         with self._cond:
             if not self._running:
                 return
@@ -239,6 +241,7 @@ class AsyncGPIOController:
 
     def _apply(self, gpio_num, value):
         """Write the GPIO state to hardware."""
+        value ^= self._invert[gpio_num]
         if self._GPIO is not None:
             try:
                 self._GPIO.output(gpio_num, value)
@@ -443,15 +446,16 @@ class PrinterExtruder:
         self._async_gpio_num = None
         motion_pin_name = config.get('extrude_motion_pin', None)
         if motion_pin_name is not None:
-            gpio_num = _parse_gpio_bcm(motion_pin_name)
-            logging.info("extruder: extrude_motion_pin='%s' parsed gpio_num=%s",
-                         motion_pin_name, gpio_num)
-            if gpio_num is not None:
+            gpio_pin = _parse_gpio_bcm(motion_pin_name)
+            logging.info("extruder: extrude_motion_pin='%s' parsed gpio=%s",
+                         motion_pin_name, gpio_pin)
+            if gpio_pin is not None:
                 # BCM GPIO on the host (Raspberry Pi): use the async controller
+                gpio_num, invert = gpio_pin
                 logging.info("extruder: using AsyncGPIOController for gpio%d",
                              gpio_num)
                 self._async_gpio = AsyncGPIOController(self.printer)
-                self._async_gpio.setup_pin(gpio_num)
+                self._async_gpio.setup_pin(gpio_num, invert)
                 self._async_gpio_num = gpio_num
             else:
                 # Non-RPi pin: fall back to MCU-scheduled digital output

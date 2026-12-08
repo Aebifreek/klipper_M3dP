@@ -2,9 +2,10 @@
 
 This document describes the `extrude_motion_pin` feature added to the
 extruder module (`klippy/kinematics/extruder.py`).  It allows a digital
-output pin to follow the extruder's extrusion state: HIGH while filament
-is actively being pushed forward, LOW when the extruder is idle or
-retracting.  A common use-case is signalling a filament-sensor, a relay,
+output pin to follow the extruder's extrusion state: active while filament
+is actively being pushed forward, inactive when the extruder is idle or
+retracting. By default, active is HIGH and inactive is LOW; `!` reverses
+the physical levels. A common use-case is signalling a filament-sensor, a relay,
 or an external controller that extrusion is in progress.
 Also possible is to completly change from the ExtruderStepper to the extrude_motion_pin by not set dir_pin, step_pin or rotation_distance.
 
@@ -27,6 +28,7 @@ have to carry a host GPIO write as a timed event.  Instead,
 3. Sleeps until that wall time and then calls `RPi.GPIO.output()`.
 
 Two safety mechanisms are built in:
+Their HIGH and LOW values refer to logical states before pin inversion.
 
 | Mechanism | Default | Purpose |
 |---|---|---|
@@ -38,9 +40,11 @@ mode and logs every state change — useful for testing on a non-Pi host.
 
 On a Klipper shutdown, including `M112`, each async controller cancels its
 pending events, stops accepting new events, and drives its configured GPIO
-pins LOW without waiting for their scheduled times. An in-progress GPIO write
-must finish before the shutdown LOW can be written. Errors are logged. On
-disconnect, each controller releases only its own pins.
+pins inactive without waiting for their scheduled times: LOW normally, or
+HIGH with `!`. An in-progress GPIO write must finish before the shutdown
+state can be written. Errors are logged. On disconnect, each controller
+releases only its own pins; an external pull-up or other hardware protection
+may be needed to maintain a safe state after release.
 
 This is not a hardware safety interlock: GPIO writes can fail, and a host
 power loss or process crash may prevent the shutdown handler from running.
@@ -68,13 +72,13 @@ The following new config keys were added to `PrinterExtruder`:
 **State machine:**
 
 * `process_move` is called for every queued move.  When a positive
-  extrusion move is detected (`axis_d > 0`) the pin is driven HIGH (once)
+  extrusion move is detected (`axis_d > 0`) the pin is driven active (once)
   and a reactor timer is armed for `_pin_idle_threshold` seconds.
 * The reactor timer re-checks two conditions before sending LOW:
   1. Wall-time idle ≥ `extrude_motion_pin_idle_delay`
   2. `toolhead.print_time − last_extrude_end_print_time` ≥
      `extrude_motion_pin_low_print_gap`
-* A retract or zero-extrusion move drives the pin LOW immediately and
+* A retract or zero-extrusion move drives the pin inactive immediately and
   disarms the idle timer.
 
 ## Configuring printer.cfg
@@ -111,9 +115,15 @@ To reference the pin via the `rpi` MCU alias (as defined in
 extrude_motion_pin: rpi:gpio17
 ```
 
-The async BCM GPIO path recognizes the `!` prefix but does **not** invert
-the output. It drives physical LOW on shutdown, which may turn active-LOW
-hardware on. Do not rely on `!gpio17` for active-LOW hardware.
+For active-LOW hardware, invert the output with `!`:
+
+```ini
+extrude_motion_pin: !gpio17
+```
+
+The pin is initially HIGH, goes LOW during forward extrusion, and returns
+HIGH when idle, retracting, or shut down. Existing configurations using `!`
+will change behavior because earlier versions ignored the prefix.
 
 > **Note:** The BCM GPIO path bypasses the MCU entirely.  The pin is
 > toggled directly from the host process using `RPi.GPIO`, so no
